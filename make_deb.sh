@@ -2,7 +2,7 @@
 
 # ================= 配置区 =================
 APP_NAME="netrt"
-VERSION="1.1.4"
+VERSION="1.1.5"
 ARCH="amd64"
 PKG_DIR="${APP_NAME}_v${VERSION}_${ARCH}"
 
@@ -77,6 +77,13 @@ sync:
   interval_hours: 1    # 同步间隔小时数 (原 SYNC_INTERVAL_HOURS)
   jitter_secs: 600     # 随机抖动范围秒数 (原 RANDOM_JITTER_SECS)
 
+# ================= 策略规则 =================
+policy:
+  isp_rule_priority: 1000   # ISP from 规则起始优先级，第 N 个 ISP 用 1000+N-1（isps[].priority 可单独指定）
+  bypass_connected: true    # 直连网段（内网/VPN/Docker 网桥等）走 main 表（未配置默认启用）
+  bypass_priority: 500      # 直连绕行规则优先级，须小于 ISP 规则优先级；该优先级上的 to <网段> lookup main 规则由 netrt 管理
+  bypass_exclude: []        # 不做直连绕行的网段（CIDR 列表）
+
 # ================= 多组特殊目标路由（新版配置） =================
 # 每组支持静态 targets 与远程 targets_url（可共存，自动合并去重）
 # targets_url 支持 Linux route-add 与 MikroTik 地址列表两种格式，下载失败自动降级本地缓存
@@ -119,6 +126,7 @@ isps:
     gateway: "2.2.2.2"
     table: "ctc"
     src_ip: "2.2.2.100"   # 建议显式固定，避免多 ISP 自动探测收敛到同一 src_ip
+    # priority: 1001      # 可选：from 规则固定优先级（未配置按 policy.isp_rule_priority + 序号）
     remote_url: "http://ros.tcp5.com/list/telecom_latest.rsc"
     sync_to_main: true
 
@@ -190,13 +198,16 @@ cat <<'EOF' > "$PKG_DIR/usr/share/doc/netrt/README.md"
 
 ### 核心机制
 - **幂等更新**: 使用 `ip route replace`，不匹配则修正。
+- **差量同步**: ISP 表不再整表 flush，默认路由与远程路由先比对再增删；远程拉取失败时保留现有路由。
+- **固定规则优先级**: ISP from 规则默认 1000 起（第 N 个 ISP 用 1000+N-1），先加后删迁移旧规则。
+- **直连网段绕行**: 自动添加 `to <直连网段> lookup main`（默认优先级 500），可用 policy.bypass_connected 关闭。
 - **自动适配**: 安装时自动将本地网卡 IP 写入 `src_ip` 字段。
 - **安全备份**: 更新前将旧路由备份至 `/tmp/rt_bak_*.txt`。
 - **下载重试**: 远程路由列表下载失败时自动重试3次（间隔10秒）。
 - **本地缓存降级**: 下载成功后缓存至 \`/var/cache/netrt/\`，网络不可用时自动使用缓存。
 - **路由去重**: 同一 CIDR 前缀不会重复写入主路由表。
 - **默认网关智能跳过**: ISP 网关与系统默认网关相同时，不添加冗余主表路由。
-- **路由看门狗**: 每5分钟检查 ISP 网关是否在路由表中，缺失时自动重载。
+- **路由看门狗**: 每5分钟精确检查各 ISP 表默认路由与固定优先级规则，缺失时自动重载，并跟进直连网段变化。
 EOF
 
 # 6. 写入 DEBIAN/control

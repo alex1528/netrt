@@ -12,8 +12,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -40,6 +42,15 @@ const (
 	WATCHDOG_INTERVAL   = 5 * time.Minute  // 路由看门狗检查间隔
 )
 
+// ================= 策略规则优先级常量 =================
+// 优先级布局（数字越小越先匹配）：docker-eth1-return.sh 用 90/100，wg-easy dual-line-route.sh 用 101~300，
+// 本程序直连绕行规则默认 500，ISP from 规则默认 1000 起（第 N 个 ISP 用 1000+N-1），系统 main/default 为 32766/32767
+const (
+	DEFAULT_ISP_RULE_PRIORITY = 1000  // ISP from 规则起始优先级
+	DEFAULT_BYPASS_PRIORITY   = 500   // 直连网段绕行规则优先级（须小于 ISP 规则优先级）
+	MAX_RULE_PRIORITY         = 32765 // 允许使用的最大优先级（32766/32767 为系统 main/default）
+)
+
 // ================= 数据结构 =================
 type ISPConfig struct {
 	Name       string `yaml:"name"`
@@ -48,6 +59,7 @@ type ISPConfig struct {
 	Table      string `yaml:"table"`
 	RemoteURL  string `yaml:"remote_url"`
 	SyncToMain bool   `yaml:"sync_to_main"`
+	Priority   int    `yaml:"priority"` // from 规则优先级（可选，未配置按 policy.isp_rule_priority + 序号）
 }
 
 type SyncConfig struct {
@@ -80,6 +92,14 @@ type SpecialTargetRoute struct {
 	TargetsURL string   `yaml:"targets_url"` // 远程目标列表 URL（支持 Linux/RouterOS 格式，与 targets 可共存合并）
 }
 
+// PolicyConfig 对应 config.yaml 中的 policy 节（策略规则优先级与直连网段绕行）
+type PolicyConfig struct {
+	ISPRulePriority int      `yaml:"isp_rule_priority"` // ISP from 规则起始优先级（第 N 个 ISP = 该值+N-1），默认 1000
+	BypassConnected *bool    `yaml:"bypass_connected"`  // 直连网段走 main 表（未配置默认启用）
+	BypassPriority  int      `yaml:"bypass_priority"`   // 直连绕行规则优先级，默认 500，须小于 ISP 规则优先级
+	BypassExclude   []string `yaml:"bypass_exclude"`    // 不做直连绕行的网段（落在这些 CIDR 内的直连网段仍按 ISP 表走）
+}
+
 type Config struct {
 	// 兼容旧版单组配置（已废弃，建议使用 special_target_routes）
 	SpecialTargetsEnabled bool     `yaml:"special_targets_enabled"`
@@ -90,10 +110,14 @@ type Config struct {
 	ISPs                []ISPConfig          `yaml:"isps"`
 	Sync                SyncConfig           `yaml:"sync"`
 	Detect              DetectConfig         `yaml:"detect"`
+	Policy              PolicyConfig         `yaml:"policy"`
 }
 
 // ================= 全局变量 =================
 var cidrRegex = regexp.MustCompile(`^(\d{1,3}\.){3}\d{1,3}(/\d{1,2})?$`)
+
+// taskMu: 串行化路由同步（runTask）与看门狗的规则修复，避免两者同时改同一张表/同一组规则
+var taskMu sync.Mutex
 
 const defaultRtTablesContent = `#
 # reserved values
@@ -183,6 +207,9 @@ func loadConfig() Config {
 
 // ================= 核心任务函数 =================
 func runTask() {
+	taskMu.Lock()
+	defer taskMu.Unlock()
+
 	logF, err := os.OpenFile(LOG_FILE, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644)
 	if err != nil {
 		fmt.Printf("无法创建日志：%v\n", err)
@@ -205,6 +232,10 @@ func runTask() {
 		logger("[警告] 配置为空，跳过本次同步\n")
 		return
 	}
+
+	// 0. 直连网段绕行规则：to <直连网段> lookup main，优先级排在 ISP from 规则之前，
+	//    避免本机用 ISP 源地址访问直连网段（内网/VPN/Docker 网桥等）时被 ISP 表带到公网网关
+	ensureConnectedBypassRules(conf, logger)
 
 	// 1. 处理多组特殊目标路由（新版配置）
 	if len(conf.SpecialTargetRoutes) > 0 {
@@ -304,12 +335,19 @@ func runTask() {
 	// 3. 处理各 ISP (包含私网和公网)
 	// 获取系统当前默认网关，用于判断是否跳过 defaultrt
 	systemDefaultGW := getDefaultGateway()
-	// 硬约束：同一 src_ip 仅允许绑定 1 个策略表
-	srcIPBinding := make(map[string]string)
 
+	// 主表快照：主表同步时先比对，已一致的前缀不再重复写入
+	mainRoutes, err := listRoutes("main")
+	if err != nil {
+		logger("[警告] 读取主路由表失败：%v\n", err)
+	}
+	mainSnap := groupRoutesByDest(mainRoutes)
 	// 用于跟踪已同步到主表的 CIDR，避免多 ISP 重复写入
 	mainTableSynced := make(map[string]bool)
-	for _, isp := range conf.ISPs {
+
+	// 网卡探测、src_ip 补全、同源冲突判定统一在 planISPs 中完成（看门狗复用同一套判定）
+	for _, plan := range planISPs(conf, systemDefaultGW) {
+		isp := plan.ISP
 		logger("[ISP] 正在同步：%s\n", isp.Name)
 
 		// A. 自动管理路由表 ID (注册到 /etc/iproute2/rt_tables)
@@ -318,30 +356,11 @@ func runTask() {
 			continue
 		}
 
-		// B. 探测网卡信息 (自动识别私网/公网网卡)
-		localIP, device, err := findInterfaceInfo(isp.Gateway)
-		if err != nil {
-			if isp.SrcIP != "" {
-				if devBySrc, derr := findInterfaceBySrcIP(isp.SrcIP); derr == nil {
-					localIP = isp.SrcIP
-					device = devBySrc
-					logger(" [提示] 网关探测失败，已通过 src_ip=%s 反查网卡 %s 继续\n", isp.SrcIP, device)
-				} else {
-					logger(" [警告] 无法为网关 %s 探测接口：%v，且 src_ip 兜底失败：%v\n", isp.Gateway, err, derr)
-					continue
-				}
-			} else {
-				logger(" [警告] 无法为网关 %s 探测接口：%v\n", isp.Gateway, err)
-				continue
-			}
+		// B. 网卡探测结果 (自动识别私网/公网网卡)
+		for _, note := range plan.Notes {
+			logger("%s", note)
 		}
-		if isp.SrcIP == "" {
-			isp.SrcIP = localIP
-			logger(" [提示] %s 未显式配置 src_ip，自动探测为 %s\n", isp.Name, isp.SrcIP)
-		}
-
-		if isp.SrcIP == "" {
-			logger(" [警告] %s 的 src_ip 为空，跳过该 ISP\n", isp.Name)
+		if plan.Action == planSkip {
 			continue
 		}
 
@@ -350,74 +369,82 @@ func runTask() {
 			cleanupSrcRulesExceptTable(isp.SrcIP, "", logger)
 		}
 
-		if boundTable, exists := srcIPBinding[isp.SrcIP]; exists && boundTable != isp.Table {
+		switch plan.Action {
+		case planConflict:
 			// 同源冲突时，清理该 src_ip 绑定到冲突表的历史残留，只保留已绑定表
-			cleanupSrcRulesExceptTable(isp.SrcIP, boundTable, logger)
-			logger(" [冲突] src_ip %s 已绑定表 %s，拒绝再次绑定到 %s（ISP:%s），已跳过\n", isp.SrcIP, boundTable, isp.Table, isp.Name)
+			cleanupSrcRulesExceptTable(isp.SrcIP, plan.BoundTable, logger)
+			logger(" [冲突] src_ip %s 已绑定表 %s，拒绝再次绑定到 %s（ISP:%s），已跳过\n", isp.SrcIP, plan.BoundTable, isp.Table, isp.Name)
 			continue
-		}
-		srcIPBinding[isp.SrcIP] = isp.Table
-
-		// 当 defaultrt 的网关与系统默认网关一致时，无需维护策略 rule，且应清理该 src_ip 的历史绑定
-		if isp.Table == "defaultrt" && isp.Gateway == systemDefaultGW {
+		case planDefaultSkip:
+			// 当 defaultrt 的网关与系统默认网关一致时，无需维护策略 rule，且应清理该 src_ip 的历史绑定
 			logger("[ISP] %s 网关 %s 与系统默认网关一致，已清理 src_ip 的策略规则并跳过\n", isp.Name, isp.Gateway)
 			continue
 		}
+		device := plan.Device
 
 		// C. 备份当前路由表 (升级保护)
 		backupPath := fmt.Sprintf("/tmp/rt_bak_%s.txt", isp.Table)
 		exec.Command("sh", "-c", fmt.Sprintf("ip route show table %s > %s 2>/dev/null", isp.Table, backupPath)).Run()
 
-		// D. 【关键】先 flush 清空路由表，再重新添加默认路由 (确保状态一致)
-		if isp.Gateway != "" && device != "" && isp.SrcIP != "" {
-			// 执行 flush 清空旧路由
-			exec.Command("ip", "route", "flush", "table", isp.Table).Run()
-			logger(" [操作] 已清空路由表 %s\n", isp.Table)
-			// 添加默认路由
-			ensureTableDefaultRoute(isp.Gateway, device, isp.SrcIP, isp.Table)
+		// D. 默认路由：先比对再改，不再 flush 整表（避免清空到重建之间该 src_ip 的流量落到 main 表、走错线路）
+		if isp.Gateway == "" {
+			logger(" [警告] %s 未配置 gateway，跳过路由表维护\n", isp.Name)
+			continue
+		}
+		syncTableDefaultRoute(isp.Gateway, device, isp.SrcIP, isp.Table, logger)
+
+		// E. 策略规则：先清理同 src_ip 绑定到其它表的历史规则，再按固定优先级维护当前表规则
+		cleanupSrcRulesExceptTable(isp.SrcIP, isp.Table, logger)
+		if isp.Table != "defaultrt" {
+			ensureIpRuleClean(isp.SrcIP, isp.Table, plan.Priority, logger)
 		}
 
-		// E. 强制同步策略规则：先清理同 src_ip 绑定到其它表的历史规则，再维护当前表规则
-		if isp.SrcIP != "" {
-			cleanupSrcRulesExceptTable(isp.SrcIP, isp.Table, logger)
-		}
-		if isp.SrcIP != "" && isp.Table != "defaultrt" {
-			ensureIpRuleClean(isp.SrcIP, isp.Table, logger)
-		}
-
-		// F. 获取并下发远程路由
+		// F. 获取远程路由，与表内现有路由做差量同步（只增删变化的部分）
+		var targets []string
 		if isp.RemoteURL != "" {
-			targets, err := fetchAndVerifyRoutes(isp.RemoteURL, isp.Table)
+			t, err := fetchAndVerifyRoutes(isp.RemoteURL, isp.Table)
 			if err != nil {
-				logger(" [拒绝] 远程数据校验失败：%v\n", err)
+				logger(" [拒绝] 远程数据校验失败：%v（表 %s 现有路由保持不变）\n", err, isp.Table)
 				continue
 			}
-
-			// 遍历添加路由
-			addedCount := 0
-			for _, t := range targets {
-				// 1. 添加到 ISP 专用路由表
-				applyRoute(t, isp.Gateway, isp.Table, device)
-
-				norm := normalizeCIDR(t)
-				allowMainSync := isp.SyncToMain && isp.Gateway != systemDefaultGW
-
-				// 2. 主路由表同步：仅在允许条件下写入，否则清理该 ISP 对应静态路由残留
-				if allowMainSync {
-					if !mainTableSynced[norm] {
-						mainTableSynced[norm] = true
-						applyRouteClean(t, isp.Gateway, "", device)
-					}
-				} else if !mainTableSynced[norm] {
-					removeRouteClean(t, "")
-				}
-
-				addedCount++
-			}
-
-			logger(" [完成] %s 同步成功 (IP:%s, Dev:%s, 条目:%d, 主表同步:%v)\n",
-				isp.Name, isp.SrcIP, device, addedCount, isp.SyncToMain)
+			targets = t
 		}
+
+		existing, err := listRoutes(isp.Table)
+		if err != nil {
+			logger(" [警告] 读取路由表 %s 失败：%v，跳过差量同步\n", isp.Table, err)
+			continue
+		}
+		// 未配置 remote_url 时目标集为空：表内只保留默认路由（与原 flush 语义一致）
+		changed, kept, removed := syncTableRoutes(isp.Table, isp.Gateway, device, targets, existing)
+		if isp.RemoteURL == "" {
+			if removed > 0 {
+				logger(" [完成] %s 未配置 remote_url，已清理表 %s 中 %d 条非默认路由\n", isp.Name, isp.Table, removed)
+			}
+			continue
+		}
+
+		// 主路由表同步：仅在允许条件下写入，否则清理该 ISP 对应静态路由残留
+		allowMainSync := isp.SyncToMain && isp.Gateway != systemDefaultGW
+		mainChanged, mainRemoved := 0, 0
+		for _, t := range targets {
+			norm := normalizeCIDR(t)
+			if allowMainSync {
+				if !mainTableSynced[norm] {
+					mainTableSynced[norm] = true
+					if syncOneRoute(norm, isp.Gateway, device, "", mainSnap[norm]) {
+						mainChanged++
+					}
+				}
+			} else if !mainTableSynced[norm] && len(mainSnap[norm]) > 0 {
+				removeRouteClean(norm, "")
+				delete(mainSnap, norm)
+				mainRemoved++
+			}
+		}
+
+		logger(" [完成] %s 同步成功 (IP:%s, Dev:%s, 条目:%d, 新增/更新:%d, 未变:%d, 删除过期:%d, 主表同步:%v, 主表变更:%d, 主表清理:%d)\n",
+			isp.Name, isp.SrcIP, device, len(targets), changed, kept, removed, isp.SyncToMain, mainChanged, mainRemoved)
 	}
 
 	logger("=== 路由同步任务结束 ===\n")
@@ -532,130 +559,284 @@ func findInterfaceBySrcIP(srcIP string) (string, error) {
 	return "", fmt.Errorf("未找到 src_ip %s 对应网卡", srcIP)
 }
 
-// ensureTableDefaultRoute: 强制同步表内默认路由
-func ensureTableDefaultRoute(gw, dev, src, table string) {
-	exec.Command("ip", "route", "replace", "default", "via", gw, "dev", dev, "src", src, "table", table).Run()
+// ================= 策略优先级与 ISP 同步计划 =================
+
+// policySettings: 解析并兜底后的 policy 配置
+type policySettings struct {
+	ISPBase        int
+	BypassEnabled  bool
+	BypassPriority int
 }
 
-// ensureIpRuleClean: 幂等维护策略规则
-// - 无规则时添加 1 条
-// - 多于 1 条时仅删除多余项
-// - 恰好 1 条时保持不变
-func ensureIpRuleClean(srcIP, tableName string, logger func(string, ...interface{})) {
-	out, err := exec.Command("ip", "rule", "show").Output()
+func validRulePriority(p int) bool {
+	return p >= 1 && p <= MAX_RULE_PRIORITY
+}
+
+// resolvePolicy: 读取 policy 节，未配置或越界时使用默认值
+func resolvePolicy(conf Config) policySettings {
+	ps := policySettings{
+		ISPBase:        DEFAULT_ISP_RULE_PRIORITY,
+		BypassEnabled:  true,
+		BypassPriority: DEFAULT_BYPASS_PRIORITY,
+	}
+	if validRulePriority(conf.Policy.ISPRulePriority) {
+		ps.ISPBase = conf.Policy.ISPRulePriority
+	}
+	if conf.Policy.BypassConnected != nil {
+		ps.BypassEnabled = *conf.Policy.BypassConnected
+	}
+	if validRulePriority(conf.Policy.BypassPriority) {
+		ps.BypassPriority = conf.Policy.BypassPriority
+	}
+	return ps
+}
+
+// ispRulePriority: ISP from 规则的固定优先级；isps[].priority 优先，否则为 起始优先级+序号
+func ispRulePriority(ps policySettings, isp ISPConfig, idx int) int {
+	if validRulePriority(isp.Priority) {
+		return isp.Priority
+	}
+	p := ps.ISPBase + idx
+	if p > MAX_RULE_PRIORITY {
+		p = MAX_RULE_PRIORITY
+	}
+	return p
+}
+
+// ISP 同步计划动作
+const (
+	planApply       = iota // 正常维护路由表与策略规则
+	planSkip               // 网卡/src_ip 探测失败，跳过
+	planConflict           // src_ip 已被前面的 ISP 绑定到其它表，跳过
+	planDefaultSkip        // defaultrt 网关与系统默认网关一致，跳过
+)
+
+// ispPlan: 单个 ISP 的同步计划（runTask 与看门狗共用同一套判定）
+type ispPlan struct {
+	ISP        ISPConfig // SrcIP 已补全
+	Device     string
+	Priority   int
+	Action     int
+	BoundTable string   // planConflict 时，src_ip 已绑定的表
+	Notes      []string // 探测过程中的日志，由 runTask 输出
+}
+
+// planISPs: 探测各 ISP 出口网卡、补全 src_ip，并按"同一 src_ip 仅绑定 1 个表"硬约束给出动作（无副作用）
+func planISPs(conf Config, systemDefaultGW string) []ispPlan {
+	ps := resolvePolicy(conf)
+	srcIPBinding := make(map[string]string)
+	plans := make([]ispPlan, 0, len(conf.ISPs))
+
+	for idx, isp := range conf.ISPs {
+		p := ispPlan{ISP: isp, Priority: ispRulePriority(ps, isp, idx), Action: planSkip}
+
+		localIP, device, err := findInterfaceInfo(isp.Gateway)
+		if err != nil {
+			if isp.SrcIP == "" {
+				p.Notes = append(p.Notes, fmt.Sprintf(" [警告] 无法为网关 %s 探测接口：%v\n", isp.Gateway, err))
+				plans = append(plans, p)
+				continue
+			}
+			devBySrc, derr := findInterfaceBySrcIP(isp.SrcIP)
+			if derr != nil {
+				p.Notes = append(p.Notes, fmt.Sprintf(" [警告] 无法为网关 %s 探测接口：%v，且 src_ip 兜底失败：%v\n", isp.Gateway, err, derr))
+				plans = append(plans, p)
+				continue
+			}
+			localIP, device = isp.SrcIP, devBySrc
+			p.Notes = append(p.Notes, fmt.Sprintf(" [提示] 网关探测失败，已通过 src_ip=%s 反查网卡 %s 继续\n", isp.SrcIP, device))
+		}
+		if p.ISP.SrcIP == "" {
+			p.ISP.SrcIP = localIP
+			p.Notes = append(p.Notes, fmt.Sprintf(" [提示] %s 未显式配置 src_ip，自动探测为 %s\n", isp.Name, localIP))
+		}
+		if p.ISP.SrcIP == "" {
+			p.Notes = append(p.Notes, fmt.Sprintf(" [警告] %s 的 src_ip 为空，跳过该 ISP\n", isp.Name))
+			plans = append(plans, p)
+			continue
+		}
+		p.Device = device
+
+		if bound, exists := srcIPBinding[p.ISP.SrcIP]; exists && bound != isp.Table {
+			p.Action = planConflict
+			p.BoundTable = bound
+			plans = append(plans, p)
+			continue
+		}
+		srcIPBinding[p.ISP.SrcIP] = isp.Table
+
+		if isp.Table == "defaultrt" && isp.Gateway == systemDefaultGW {
+			p.Action = planDefaultSkip
+			plans = append(plans, p)
+			continue
+		}
+
+		p.Action = planApply
+		plans = append(plans, p)
+	}
+	return plans
+}
+
+// ================= ip rule 解析与维护 =================
+
+// ipRule: `ip -4 rule show` 的一行
+type ipRule struct {
+	Pref  int
+	From  string // 未出现时为 all
+	To    string // 未出现时为 all
+	Table string // lookup / table 的值（可能是表名或数字 ID）
+	Extra bool   // 含 fwmark/iif/oif/not 等其它匹配条件或标志（本程序不管理这类规则）
+	Raw   string
+}
+
+// listIPRules: 解析当前 IPv4 策略规则
+func listIPRules() ([]ipRule, error) {
+	out, err := exec.Command("ip", "-4", "rule", "show").Output()
+	if err != nil {
+		return nil, err
+	}
+	var rules []ipRule
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		idx := strings.Index(line, ":")
+		if idx <= 0 {
+			continue
+		}
+		pref, err := strconv.Atoi(strings.TrimSpace(line[:idx]))
+		if err != nil {
+			continue
+		}
+		r := ipRule{Pref: pref, From: "all", To: "all", Raw: line}
+		f := strings.Fields(line[idx+1:])
+		for i := 0; i < len(f); i++ {
+			key := f[i]
+			switch key {
+			case "from", "to", "lookup", "table":
+				if i+1 >= len(f) {
+					r.Extra = true
+					continue
+				}
+				val := f[i+1]
+				i++
+				switch key {
+				case "from":
+					r.From = val
+				case "to":
+					r.To = val
+				default:
+					r.Table = val
+				}
+			default:
+				r.Extra = true
+			}
+		}
+		rules = append(rules, r)
+	}
+	return rules, nil
+}
+
+// sameRuleAddr: 比较规则中的地址（兼容 1.2.3.4 与 1.2.3.4/32 两种写法）
+func sameRuleAddr(a, b string) bool {
+	if a == b {
+		return true
+	}
+	if a == "all" || b == "all" || a == "" || b == "" {
+		return false
+	}
+	return normalizeCIDR(a) == normalizeCIDR(b)
+}
+
+// tableMatches: 比较表名与表 ID（精简系统下 `ip rule show` 可能输出数字 ID）
+func tableMatches(got, want string) bool {
+	if got == "" || want == "" {
+		return false
+	}
+	if got == want {
+		return true
+	}
+	gid, wid := resolveTableID(got), resolveTableID(want)
+	return gid != "" && gid == wid
+}
+
+// isPlainSrcRule: 是否为 "from <srcIP> lookup <表>" 形式（无 to、无其它匹配条件）
+func isPlainSrcRule(r ipRule, srcIP string) bool {
+	return !r.Extra && r.To == "all" && r.Table != "" && sameRuleAddr(r.From, srcIP)
+}
+
+// ensureIpRuleClean: 按固定优先级幂等维护 from <srcIP> lookup <表>
+// - 目标优先级上没有时先添加，添加成功后再删除旧优先级/重复的同类规则（先加后删，切换过程不断路）
+// - 目标优先级上已有 1 条时保持不变
+func ensureIpRuleClean(srcIP, tableName string, prio int, logger func(string, ...interface{})) {
+	rules, err := listIPRules()
 	if err != nil {
 		logger(" [警告] 无法获取当前 rule 列表：%v\n", err)
 		return
 	}
 
-	lines := strings.Split(string(out), "\n")
-	targetLookupPattern := fmt.Sprintf("from %s lookup %s", srcIP, tableName)
-	targetTablePattern := fmt.Sprintf("from %s table %s", srcIP, tableName)
-	srcPattern := fmt.Sprintf("from %s ", srcIP)
-
-	// 精简系统下 `ip rule show` 可能输出数字表 ID 而非表名，需同时匹配
-	tableID := resolveTableID(tableName)
-	targetLookupIDPattern, targetTableIDPattern := "", ""
-	if tableID != "" && tableID != tableName {
-		targetLookupIDPattern = fmt.Sprintf("from %s lookup %s", srcIP, tableID)
-		targetTableIDPattern = fmt.Sprintf("from %s table %s", srcIP, tableID)
-	}
-
-	exactCount := 0
-	var otherTableLines []string
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" {
+	var exact []ipRule
+	hasDesired := false
+	for _, r := range rules {
+		if !isPlainSrcRule(r, srcIP) || !tableMatches(r.Table, tableName) {
 			continue
 		}
+		exact = append(exact, r)
+		if r.Pref == prio {
+			hasDesired = true
+		}
+	}
 
-		if strings.Contains(line, targetLookupPattern) || strings.Contains(line, targetTablePattern) ||
-			(targetLookupIDPattern != "" && (strings.Contains(line, targetLookupIDPattern) || strings.Contains(line, targetTableIDPattern))) {
-			exactCount++
+	if !hasDesired {
+		out, err := exec.Command("ip", "-4", "rule", "add", "from", srcIP, "table", tableName, "priority", strconv.Itoa(prio)).CombinedOutput()
+		if err != nil {
+			// 添加失败时不动旧规则，保证至少还有一条可用
+			logger(" [失败] 添加 rule %d: from %s lookup %s：%v %s\n", prio, srcIP, tableName, err, strings.TrimSpace(string(out)))
+			return
+		}
+		logger(" [完成] 添加 rule %d: from %s lookup %s\n", prio, srcIP, tableName)
+	}
+
+	removed := 0
+	keptOne := false
+	for _, r := range exact {
+		if r.Pref == prio && !keptOne {
+			keptOne = true
 			continue
 		}
-
-		// 同一个源地址若绑定到了其它 table，提示冲突风险
-		if strings.Contains(line, srcPattern) && (strings.Contains(line, " lookup ") || strings.Contains(line, " table ")) {
-			otherTableLines = append(otherTableLines, line)
+		if err := exec.Command("ip", "-4", "rule", "del", "priority", strconv.Itoa(r.Pref), "from", srcIP, "table", r.Table).Run(); err == nil {
+			removed++
+			logger(" [清理] 删除旧优先级/重复 rule: %s\n", r.Raw)
 		}
 	}
 
-	if len(otherTableLines) > 0 {
-		logger(" [提示] 源地址 %s 同时命中其它策略表，可能存在规则冲突（当前目标表 %s）\n", srcIP, tableName)
-		for _, l := range otherTableLines {
-			logger(" [提示]   其它 rule: %s\n", l)
-		}
-	}
-
-	if exactCount == 0 {
-		exec.Command("ip", "rule", "add", "from", srcIP, "table", tableName).Run()
-		logger(" [完成] 添加 rule: from %s lookup %s\n", srcIP, tableName)
-		return
-	}
-
-	if exactCount == 1 {
-		logger(" [完成] rule 已存在且唯一: from %s lookup %s\n", srcIP, tableName)
-		return
-	}
-
-	deleteTimes := exactCount - 1
-	deletedCount := 0
-	for i := 0; i < deleteTimes; i++ {
-		if err := exec.Command("ip", "rule", "del", "from", srcIP, "table", tableName).Run(); err == nil {
-			deletedCount++
-		}
-	}
-	logger(" [完成] 已清理 %d 条重复 rule，保留 1 条 from %s lookup %s\n", deletedCount, srcIP, tableName)
-
-	if deletedCount != deleteTimes {
-		logger(" [警告] 预期清理 %d 条，实际清理 %d 条，请检查规则状态\n", deleteTimes, deletedCount)
+	if hasDesired && removed == 0 {
+		logger(" [完成] rule 已存在且唯一: %d: from %s lookup %s\n", prio, srcIP, tableName)
 	}
 }
 
-// cleanupSrcRulesExceptTable: 清理某 src_ip 绑定到非目标表的策略规则
-// keepTable 为空时，表示清理该 src_ip 的所有策略规则。
+// cleanupSrcRulesExceptTable: 清理某 src_ip 绑定到非目标表的 "from <srcIP> lookup <表>" 规则
+// keepTable 为空时，表示清理该 src_ip 的所有此类规则。带 to/fwmark/iif 等条件的规则不在清理范围内。
 func cleanupSrcRulesExceptTable(srcIP, keepTable string, logger func(string, ...interface{})) {
 	if strings.TrimSpace(srcIP) == "" {
 		return
 	}
 
-	out, err := exec.Command("ip", "rule", "show").Output()
+	rules, err := listIPRules()
 	if err != nil {
 		logger(" [警告] 无法获取当前 rule 列表用于冲突清理：%v\n", err)
 		return
 	}
 
-	lines := strings.Split(string(out), "\n")
-	srcPattern := fmt.Sprintf("from %s ", srcIP)
 	deleted := 0
-
-	// 精简系统下 `ip rule show` 可能输出数字表 ID，需将 keepTable 解析为数字 ID 一并比对
-	keepTableID := resolveTableID(keepTable)
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || !strings.Contains(line, srcPattern) {
+	for _, r := range rules {
+		if !isPlainSrcRule(r, srcIP) {
 			continue
 		}
-
-		table := ""
-		if idx := strings.Index(line, " lookup "); idx >= 0 {
-			table = strings.Fields(line[idx+8:])[0]
-		} else if idx := strings.Index(line, " table "); idx >= 0 {
-			table = strings.Fields(line[idx+7:])[0]
-		}
-
-		if table == "" {
+		if keepTable != "" && tableMatches(r.Table, keepTable) {
 			continue
 		}
-		if keepTable != "" && (table == keepTable || (keepTableID != "" && table == keepTableID)) {
-			continue
-		}
-
-		if err := exec.Command("ip", "rule", "del", "from", srcIP, "table", table).Run(); err == nil {
+		if err := exec.Command("ip", "-4", "rule", "del", "priority", strconv.Itoa(r.Pref), "from", srcIP, "table", r.Table).Run(); err == nil {
 			deleted++
-			logger(" [清理] 删除冲突 rule: %s\n", line)
+			logger(" [清理] 删除冲突 rule: %s\n", r.Raw)
 		}
 	}
 
@@ -664,6 +845,366 @@ func cleanupSrcRulesExceptTable(srcIP, keepTable string, logger func(string, ...
 			logger(" [完成] 已清理 src_ip %s 的全部策略 rule（%d 条）\n", srcIP, deleted)
 		} else {
 			logger(" [完成] 已清理 src_ip %s 非表 %s 的冲突 rule（%d 条）\n", srcIP, keepTable, deleted)
+		}
+	}
+}
+
+// ================= 直连网段绕行规则 =================
+
+// connectedNetworks: main 表中内核生成的直连网段（proto kernel scope link），返回 CIDR -> 网卡
+func connectedNetworks() (map[string]string, error) {
+	out, err := exec.Command("ip", "-4", "route", "show", "table", "main", "proto", "kernel", "scope", "link").Output()
+	if err != nil {
+		return nil, err
+	}
+	nets := make(map[string]string)
+	for _, line := range strings.Split(string(out), "\n") {
+		r, ok := parseRouteLine(line)
+		if !ok || r.Dest == "default" || !isUnicastRoute(r) {
+			continue
+		}
+		nets[r.Dest] = r.Dev
+	}
+	return nets, nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+// ensureConnectedBypassRules: 维护 "to <直连网段> lookup main"（优先级 policy.bypass_priority）
+// - 本程序只管理该优先级上的 from all to <网段> lookup main 规则，网段消失时自动删除
+// - 已有更靠前的同类规则（如 docker-eth1-return.sh 在 90 加的）时不重复添加
+// - bypass_connected=false 或未配置 ISP 时，清理本程序加过的绕行规则
+// 只在有变化时输出日志
+func ensureConnectedBypassRules(conf Config, logger func(string, ...interface{})) {
+	ps := resolvePolicy(conf)
+	rules, err := listIPRules()
+	if err != nil {
+		logger(" [警告] 无法获取当前 rule 列表用于直连绕行：%v\n", err)
+		return
+	}
+
+	owned := make(map[string][]ipRule) // 本程序优先级上的绕行规则
+	covered := make(map[string]bool)   // 已有更靠前的同类规则
+	for _, r := range rules {
+		if r.Extra || r.From != "all" || r.To == "all" || !tableMatches(r.Table, "main") {
+			continue
+		}
+		to := normalizeCIDR(r.To)
+		if r.Pref == ps.BypassPriority {
+			owned[to] = append(owned[to], r)
+		} else if r.Pref < ps.BypassPriority {
+			covered[to] = true
+		}
+	}
+
+	want := make(map[string]string)
+	enabled := ps.BypassEnabled && len(conf.ISPs) > 0
+	if enabled {
+		nets, err := connectedNetworks()
+		if err != nil {
+			// 读不到直连网段时不做任何删除，避免误删
+			logger(" [警告] 读取直连网段失败：%v，跳过直连绕行维护\n", err)
+			return
+		}
+		want = nets
+
+		// bypass_exclude：落在排除网段内的直连网段不做绕行
+		for _, ex := range conf.Policy.BypassExclude {
+			ex = strings.TrimSpace(ex)
+			if ex == "" {
+				continue
+			}
+			_, exNet, err := net.ParseCIDR(normalizeCIDR(ex))
+			if err != nil {
+				logger(" [警告] policy.bypass_exclude 中的 %q 不是合法 CIDR，已忽略\n", ex)
+				continue
+			}
+			exOnes, _ := exNet.Mask.Size()
+			for n := range want {
+				_, nNet, err := net.ParseCIDR(n)
+				if err != nil {
+					continue
+				}
+				if nOnes, _ := nNet.Mask.Size(); nOnes >= exOnes && exNet.Contains(nNet.IP) {
+					delete(want, n)
+				}
+			}
+		}
+
+		minISP := 0
+		for idx, isp := range conf.ISPs {
+			p := ispRulePriority(ps, isp, idx)
+			if minISP == 0 || p < minISP {
+				minISP = p
+			}
+		}
+		if ps.BypassPriority >= minISP {
+			logger(" [警告] policy.bypass_priority(%d) 不小于 ISP 规则最小优先级(%d)，直连绕行不会生效\n", ps.BypassPriority, minISP)
+		}
+	}
+
+	prioStr := strconv.Itoa(ps.BypassPriority)
+	for _, n := range sortedKeys(want) {
+		if len(owned[n]) > 0 || covered[n] {
+			continue
+		}
+		out, err := exec.Command("ip", "-4", "rule", "add", "to", n, "table", "main", "priority", prioStr).CombinedOutput()
+		if err != nil {
+			logger(" [失败] 添加直连绕行 rule %d: to %s lookup main：%v %s\n", ps.BypassPriority, n, err, strings.TrimSpace(string(out)))
+			continue
+		}
+		logger(" [绕行] 添加 rule %d: to %s lookup main（直连网段，网卡 %s）\n", ps.BypassPriority, n, want[n])
+	}
+
+	for _, n := range sortedKeys(owned) {
+		keep := 0
+		if _, ok := want[n]; ok {
+			keep = 1
+		}
+		rs := owned[n]
+		for i := keep; i < len(rs); i++ {
+			if err := exec.Command("ip", "-4", "rule", "del", "priority", prioStr, "to", n, "table", "main").Run(); err == nil {
+				logger(" [绕行] 删除 rule: %s\n", rs[i].Raw)
+			}
+		}
+	}
+}
+
+// ================= 路由解析与差量同步 =================
+
+// routeEntry: `ip -4 route show` 的一行
+type routeEntry struct {
+	Type   string // 路由类型（unreachable/blackhole 等），空表示 unicast
+	Dest   string // 规范化后的 CIDR，或 "default"
+	Via    string
+	Dev    string
+	Src    string
+	Metric string
+	Raw    string
+}
+
+var routeTypeKeywords = map[string]bool{
+	"unicast": true, "unreachable": true, "blackhole": true, "prohibit": true, "throw": true,
+	"local": true, "broadcast": true, "multicast": true, "anycast": true, "nat": true,
+}
+
+func parseRouteLine(line string) (routeEntry, bool) {
+	f := strings.Fields(line)
+	if len(f) == 0 || f[0] == "nexthop" {
+		return routeEntry{}, false
+	}
+	r := routeEntry{Raw: strings.TrimSpace(line)}
+	i := 0
+	if routeTypeKeywords[f[0]] {
+		r.Type = f[0]
+		i = 1
+	}
+	if i >= len(f) {
+		return routeEntry{}, false
+	}
+	if f[i] == "default" {
+		r.Dest = "default"
+	} else {
+		r.Dest = normalizeCIDR(f[i])
+		if _, _, err := net.ParseCIDR(r.Dest); err != nil {
+			return routeEntry{}, false
+		}
+	}
+	for j := i + 1; j+1 < len(f); j++ {
+		switch f[j] {
+		case "via":
+			r.Via = f[j+1]
+			j++
+		case "dev":
+			r.Dev = f[j+1]
+			j++
+		case "src":
+			r.Src = f[j+1]
+			j++
+		case "metric":
+			r.Metric = f[j+1]
+			j++
+		}
+	}
+	return r, true
+}
+
+// listRoutes: 读取指定路由表的 IPv4 路由
+func listRoutes(table string) ([]routeEntry, error) {
+	out, err := exec.Command("ip", "-4", "route", "show", "table", table).Output()
+	if err != nil {
+		return nil, err
+	}
+	var routes []routeEntry
+	for _, line := range strings.Split(string(out), "\n") {
+		if r, ok := parseRouteLine(line); ok {
+			routes = append(routes, r)
+		}
+	}
+	return routes, nil
+}
+
+func groupRoutesByDest(routes []routeEntry) map[string][]routeEntry {
+	m := make(map[string][]routeEntry)
+	for _, r := range routes {
+		m[r.Dest] = append(m[r.Dest], r)
+	}
+	return m
+}
+
+func isZeroMetric(m string) bool { return m == "" || m == "0" }
+
+func isUnicastRoute(r routeEntry) bool { return r.Type == "" || r.Type == "unicast" }
+
+// routeMatches: 是否为期望的 "<dest> via <via> dev <dev>"（metric 0 的单播路由）
+func routeMatches(r routeEntry, via, dev string) bool {
+	return isUnicastRoute(r) && isZeroMetric(r.Metric) && r.Via == via && (dev == "" || r.Dev == dev)
+}
+
+// delRoute: 按解析出的关键字段精确删除一条路由
+func delRoute(r routeEntry, table string) error {
+	args := []string{"-4", "route", "del"}
+	if !isUnicastRoute(r) {
+		args = append(args, r.Type)
+	}
+	args = append(args, r.Dest)
+	if r.Via != "" {
+		args = append(args, "via", r.Via)
+	}
+	if r.Dev != "" {
+		args = append(args, "dev", r.Dev)
+	}
+	if r.Metric != "" {
+		args = append(args, "metric", r.Metric)
+	}
+	if table != "" {
+		args = append(args, "table", table)
+	}
+	return exec.Command("ip", args...).Run()
+}
+
+// syncOneRoute: 让 dest 在表中只保留一条 "via <via> dev <dev>"；已一致时不做任何操作
+// 先 replace 写入新路由，再删除其它 metric 的旧条目（先加后删，不留空窗）。返回是否有变更。
+func syncOneRoute(dest, via, dev, table string, existing []routeEntry) bool {
+	matched := false
+	for _, r := range existing {
+		if routeMatches(r, via, dev) {
+			matched = true
+			break
+		}
+	}
+	if matched && len(existing) == 1 {
+		return false
+	}
+
+	changed := false
+	if !matched {
+		args := []string{"-4", "route", "replace", dest, "via", via}
+		if dev != "" {
+			args = append(args, "dev", dev)
+		}
+		if table != "" {
+			args = append(args, "table", table)
+		}
+		if err := exec.Command("ip", args...).Run(); err != nil {
+			// 新路由没写进去时不删旧条目
+			return false
+		}
+		changed = true
+	}
+	// replace 只覆盖 metric 0 的条目，其它 metric 的旧条目单独删除
+	for _, r := range existing {
+		if isZeroMetric(r.Metric) {
+			continue
+		}
+		if delRoute(r, table) == nil {
+			changed = true
+		}
+	}
+	return changed
+}
+
+// syncTableRoutes: ISP 专用表差量同步（默认路由由 syncTableDefaultRoute 单独维护，这里不动）
+// 目标集内的前缀确保存在且一致，表内多出的非默认路由删除。返回 新增/更新、未变、删除 条数。
+func syncTableRoutes(table, via, dev string, targets []string, existing []routeEntry) (int, int, int) {
+	byDest := make(map[string][]routeEntry)
+	for _, r := range existing {
+		if r.Dest == "default" {
+			continue
+		}
+		byDest[r.Dest] = append(byDest[r.Dest], r)
+	}
+
+	changed, kept, removed := 0, 0, 0
+	want := make(map[string]bool, len(targets))
+	for _, t := range targets {
+		n := normalizeCIDR(t)
+		if want[n] {
+			continue
+		}
+		want[n] = true
+		if syncOneRoute(n, via, dev, table, byDest[n]) {
+			changed++
+		} else {
+			kept++
+		}
+	}
+
+	for dest, rs := range byDest {
+		if want[dest] {
+			continue
+		}
+		for _, r := range rs {
+			if delRoute(r, table) == nil {
+				removed++
+			}
+		}
+	}
+	return changed, kept, removed
+}
+
+// syncTableDefaultRoute: 比对表内默认路由，不一致时 replace，并删除其它 metric 的多余默认路由
+func syncTableDefaultRoute(gw, dev, src, table string, logger func(string, ...interface{})) {
+	existing, err := listRoutes(table)
+	if err != nil {
+		existing = nil
+	}
+	var defs []routeEntry
+	for _, r := range existing {
+		if r.Dest == "default" {
+			defs = append(defs, r)
+		}
+	}
+
+	ok := false
+	for _, r := range defs {
+		if routeMatches(r, gw, dev) && r.Src == src {
+			ok = true
+			break
+		}
+	}
+	if !ok {
+		out, err := exec.Command("ip", "-4", "route", "replace", "default", "via", gw, "dev", dev, "src", src, "table", table).CombinedOutput()
+		if err != nil {
+			logger(" [失败] 更新表 %s 默认路由 via %s dev %s src %s：%v %s\n", table, gw, dev, src, err, strings.TrimSpace(string(out)))
+			return
+		}
+		logger(" [操作] 已更新表 %s 默认路由: via %s dev %s src %s\n", table, gw, dev, src)
+	}
+
+	for _, r := range defs {
+		if isZeroMetric(r.Metric) {
+			continue
+		}
+		if delRoute(r, table) == nil {
+			logger(" [清理] 删除表 %s 多余默认路由: %s\n", table, r.Raw)
 		}
 	}
 }
@@ -1131,8 +1672,13 @@ func runDetectLoop() {
 
 // ================= 路由看门狗 =================
 
-// runRouteWatchdog: 定期检查各 ISP 网关是否仍在路由表中，缺失时自动触发重载
+// runRouteWatchdog: 定期检查各 ISP 专用表默认路由与固定优先级策略规则是否在位，缺失时触发重新同步；
+// 同时维护直连绕行规则（网卡/Docker 网桥增减后 5 分钟内跟上）
 func runRouteWatchdog() {
+	wlog := func(format string, a ...interface{}) {
+		fmt.Printf("[%s] [看门狗]%s", time.Now().Format("15:04:05"), fmt.Sprintf(format, a...))
+	}
+
 	for {
 		time.Sleep(WATCHDOG_INTERVAL)
 
@@ -1141,35 +1687,67 @@ func runRouteWatchdog() {
 			continue
 		}
 
-		// 获取当前完整路由表
-		out, err := exec.Command("ip", "route", "show").Output()
-		if err != nil {
-			continue
-		}
-		routeStr := string(out)
+		taskMu.Lock()
+		ensureConnectedBypassRules(conf, wlog)
+		reason := checkISPState(conf)
+		taskMu.Unlock()
 
-		// 同时检查各 ISP 专用表
-		for _, isp := range conf.ISPs {
-			if isp.Gateway == "" || isp.Table == "" || isp.RemoteURL == "" {
-				continue
-			}
-
-			// 检查该 ISP 网关是否出现在其专用路由表中
-			tableOut, err := exec.Command("ip", "route", "show", "table", isp.Table).Output()
-			if err != nil {
-				continue
-			}
-			tableStr := string(tableOut)
-
-			// 如果专用表中不包含该网关（路由可能被清除了），触发一次完整同步
-			if !strings.Contains(tableStr, isp.Gateway) && !strings.Contains(routeStr, isp.Gateway) {
-				fmt.Printf("[%s] [看门狗] %s 网关 %s 在路由表中缺失，触发重新同步\n",
-					time.Now().Format("15:04:05"), isp.Name, isp.Gateway)
-				runTask()
-				break // 一次 runTask 会同步所有 ISP，无需继续检查
-			}
+		if reason != "" {
+			wlog(" %s，触发重新同步\n", reason)
+			runTask() // 一次 runTask 会同步所有 ISP
 		}
 	}
+}
+
+// checkISPState: 精确检查每个应被维护的 ISP（与 runTask 同一套判定）：
+// 专用表中有 "default via <gw> dev <dev> src <src>"，非 defaultrt 表还要有固定优先级的 from 规则。
+// 返回第一个缺失项的描述，全部正常返回空串。
+func checkISPState(conf Config) string {
+	rules, err := listIPRules()
+	if err != nil {
+		return ""
+	}
+
+	for _, p := range planISPs(conf, getDefaultGateway()) {
+		isp := p.ISP
+		if p.Action != planApply || isp.Gateway == "" || p.Device == "" {
+			continue
+		}
+		// src_ip 不在本机网卡上时 runTask 也写不进去，跳过以免每 5 分钟空转触发
+		if _, err := findInterfaceBySrcIP(isp.SrcIP); err != nil {
+			continue
+		}
+
+		routes, err := listRoutes(isp.Table)
+		if err != nil {
+			return fmt.Sprintf("%s 读取路由表 %s 失败（%v）", isp.Name, isp.Table, err)
+		}
+		hasDefault := false
+		for _, r := range routes {
+			if r.Dest == "default" && routeMatches(r, isp.Gateway, p.Device) && r.Src == isp.SrcIP {
+				hasDefault = true
+				break
+			}
+		}
+		if !hasDefault {
+			return fmt.Sprintf("%s 表 %s 缺少默认路由 via %s dev %s src %s", isp.Name, isp.Table, isp.Gateway, p.Device, isp.SrcIP)
+		}
+
+		if isp.Table == "defaultrt" {
+			continue
+		}
+		hasRule := false
+		for _, r := range rules {
+			if r.Pref == p.Priority && isPlainSrcRule(r, isp.SrcIP) && tableMatches(r.Table, isp.Table) {
+				hasRule = true
+				break
+			}
+		}
+		if !hasRule {
+			return fmt.Sprintf("%s 缺少策略规则 %d: from %s lookup %s", isp.Name, p.Priority, isp.SrcIP, isp.Table)
+		}
+	}
+	return ""
 }
 
 // applyRoute: 应用单条路由（支持主路由表和专用路由表）
@@ -1188,28 +1766,6 @@ func applyRoute(target, via, table, dev string) {
 	}
 
 	exec.Command("ip", args...).Run()
-}
-
-// applyRouteClean: 先删除目标前缀的所有旧路由（含不同 metric），再添加新路由
-// 用于主路由表同步，避免因 metric 不同导致的重复条目
-func applyRouteClean(target, via, table, dev string) {
-	if !strings.Contains(target, "/") {
-		target += "/32"
-	}
-
-	// 先删除该前缀在目标表中的所有现有路由（循环删除直到无匹配）
-	removeRouteClean(target, table)
-
-	// 再添加唯一一条新路由
-	addArgs := []string{"route", "add", target, "via", via}
-	if dev != "" {
-		addArgs = append(addArgs, "dev", dev)
-	}
-	if table != "" {
-		addArgs = append(addArgs, "table", table)
-	}
-
-	exec.Command("ip", addArgs...).Run()
 }
 
 // removeRouteClean: 删除目标前缀在指定路由表中的所有路由项（含不同 metric）

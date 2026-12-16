@@ -5,11 +5,13 @@
 ## 功能概览
 
 - 多线 ISP 路由同步：定期拉取远程路由并写入各 ISP 专用表
-- 策略路由维护：自动维护 `ip rule`，并清理重复规则
+- 策略路由维护：自动维护 `ip rule`，ISP 的 `from` 规则使用固定优先级（默认 1000 起），先加后删迁移旧规则并清理重复规则
+- 直连网段绕行：自动为本机直连网段（内网、VPN、Docker 网桥等）添加 `to <网段> lookup main`（默认优先级 500），避免用 ISP 源地址访问直连网段时被 ISP 表带到公网网关
+- 差量同步：ISP 表不再整表 flush，默认路由与远程路由先比对再增删，只改变化的部分；远程拉取失败时保留现有路由
 - 故障探测切换：默认出口故障时自动切换可用出口
 - 主表同步去重：同一 CIDR 前缀不会重复写入主表
 - 默认网关智能跳过：ISP 网关等于系统默认网关时，不写冗余主表静态路由
-- 路由看门狗：周期检查路由缺失并触发重同步
+- 路由看门狗：每 5 分钟精确检查各 ISP 表默认路由（`default via <gw> dev <dev> src <src>`）与固定优先级规则（含未配置 `remote_url` 的 ISP），缺失时触发重同步，并跟进直连网段变化
 - `rt_tables` 自愈：缺失时自动初始化 `/etc/iproute2/rt_tables`，启动时预注册所有 ISP 表；精简系统下 `ip rule` 输出数字表 ID 时自动兼容匹配
 - 多组特殊目标路由：支持配置多个独立的特殊路由组，每组独立开关，`targets` 静态列表与 `targets_url` 远程列表可共存（自动合并去重、重试与缓存降级）
 - 策略规则硬约束：同步阶段同一 `src_ip` 只允许绑定一个 `table`，冲突会告警并跳过
@@ -49,6 +51,13 @@ sync:
   interval_hours: 1
   jitter_secs: 600
 
+# ================= 策略规则 =================
+policy:
+  isp_rule_priority: 1000   # ISP from 规则起始优先级，第 N 个 ISP 用 1000+N-1（isps[].priority 可单独指定）
+  bypass_connected: true    # 直连网段（内网/VPN/Docker 网桥等）走 main 表（未配置默认启用）
+  bypass_priority: 500      # 直连绕行规则优先级，须小于 ISP 规则优先级；该优先级上的 to <网段> lookup main 规则由 netrt 管理
+  bypass_exclude: []        # 不做直连绕行的网段（CIDR 列表）
+
 # ================= 多组特殊目标路由 =================
 # 每组支持静态 targets 与远程 targets_url（可共存，自动合并去重）
 # targets_url 支持 Linux route-add 与 MikroTik 地址列表格式，下载失败自动降级本地缓存
@@ -86,6 +95,20 @@ isps:
 ```
 
 说明：若某个 ISP 未配置 `src_ip`，程序会自动探测；但为避免多 ISP 收敛到同一源地址，建议生产环境为每个 ISP 显式固定 `src_ip`。
+
+### 策略规则优先级布局
+
+数字越小越先匹配。与同机其它脚本共存时的约定：
+
+| 优先级 | 规则 | 维护方 |
+| --- | --- | --- |
+| 90 / 100 | `to <Docker 网段> lookup main`、`fwmark 0x1/0x1 lookup 201` | docker-eth1-return.sh |
+| 101~300 | `fwmark <线路标记> lookup <线路表>` | wg-easy dual-line-route.sh |
+| 500 | `to <直连网段> lookup main` | netrt（`policy.bypass_priority`） |
+| 1000+ | `from <src_ip> lookup <ISP 表>` | netrt（`policy.isp_rule_priority` / `isps[].priority`） |
+| 32766 / 32767 | `lookup main` / `lookup default` | 系统 |
+
+升级后首次同步会把旧的无固定优先级的 `from` 规则迁移到新优先级（先加新规则再删旧规则）。已有更靠前的同网段 `lookup main` 规则（如 Docker 脚本的 90）时，netrt 不再重复添加绕行规则。
 
 ## 依赖
 
